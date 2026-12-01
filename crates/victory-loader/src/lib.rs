@@ -28,12 +28,14 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+pub mod glass_ssr;
 #[cfg(windows)]
 mod minidump;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod rt_preset;
 pub mod stream_limits;
 pub mod queue_hook;
 pub mod settings_hook;

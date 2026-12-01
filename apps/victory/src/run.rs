@@ -383,6 +383,17 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
+    // widens the reflection pre-pass SSR mask from opaque+water (0x05) to
+    // opaque+glass+water (0x07).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
+        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

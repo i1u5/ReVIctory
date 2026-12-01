@@ -526,9 +526,7 @@ impl State {
         let dynamic = std::mem::take(&mut self.dynamic);
         let held = std::mem::take(&mut self.held);
         if nulled.is_empty() {
-            for (heap, first, n) in dynamic {
-                crate::descriptor::release_dynamic(heap, first, n);
-            }
+            crate::descriptor::release_dynamic_batch(&dynamic);
             if !held.is_empty() {
                 crate::host::retire(held);
             }
@@ -539,12 +537,8 @@ impl State {
             let held = Sent(held);
             crate::host::later(move || {
                 let held = held;
-                for (heap, first, n) in nulled {
-                    crate::descriptor::null_dynamic(heap, first, n);
-                }
-                for (heap, first, n) in dynamic {
-                    crate::descriptor::release_dynamic(heap, first, n);
-                }
+                crate::descriptor::null_dynamic_batch(nulled);
+                crate::descriptor::release_dynamic_batch(&dynamic);
                 if !held.0.is_empty() {
                     crate::host::retire(held.0);
                 }
@@ -1541,7 +1535,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -1562,12 +1556,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let ranges_ref: &HeapRanges<_> = ranges;
         crate::land::each_view(false, parts.len(), &|n| {
             let mut looked = Vec::new();
-            for &index in parts[n] {
-                let res = look(index);
-                if res.is_some() || ranges_ref.has(index) {
-                    looked.push((index, res));
+            crate::shadow::with_held_scope(|| {
+                for &index in parts[n] {
+                    let res = look(index);
+                    if res.is_some() || ranges_ref.has(index) {
+                        looked.push((index, res));
+                    }
                 }
-            }
+            });
             let _ = found[n].set(looked);
         });
     }
@@ -4177,7 +4173,7 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && self.ambient(list, p, role, [x, y, z])
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -4211,53 +4207,263 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT_DEPTH, REFLECTED, Role, SKY_PROBE, Views};
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
+        use crate::ambient::{
+            AIR, ALPHA, DEPTH, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS, LIGHT_LIST,
+            PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH,
+            RAYMISS_META, RAYMISS_OUT, Role, SECONDARY_F32, SECONDARY_U32, SKY_PROBE, VIEW_LIGHTS, VIEW_RAYMISS,
+            VIEW_RESOLVE, VIEW_SECONDARY, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        let handle = |kind: ResourceType, at: (u8, u32)| self.table_handle(t, true, kind, at);
+        match role {
+            Role::RayMiss => {
+                let probe = entry(ResourceType::Srv, SKY_PROBE)
+                    .filter(|(p, _)| {
+                        p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
+                    })
+                    .map(|(_, h)| h);
+                let raymiss_views = (
+                    entry(ResourceType::Uav, RAYMISS_OUT)
+                        .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26),
+                    entry(ResourceType::Srv, RAYMISS_DEPTH)
+                        .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 41),
+                    entry(ResourceType::Srv, RAYMISS_META)
+                        .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42),
+                    handle(ResourceType::Srv, VIEW_RAYMISS),
+                );
+                if let (Some((out_d, out_h)), Some((dep_d, dep_h)), Some((meta_d, meta_h)), Some(view_h)) = raymiss_views
+                    && (out_d.Width, out_d.Height) == (dep_d.Width, dep_d.Height)
+                    && (out_d.Width, out_d.Height) == (meta_d.Width, meta_d.Height)
+                {
+                    let camera = crate::live::AMBIENT_CAMERA
+                        .get()
+                        .then(|| self.table_camera(t, VIEW_RAYMISS))
+                        .flatten();
+                    return crate::ambient::after(list, role, &Views {
+                        image: out_h,
+                        depth: dep_h,
+                        aux0: Some(meta_h),
+                        aux1: Some(view_h),
+                        format: out_d.Format.0 as u32,
+                        size: [out_d.Width as u32, out_d.Height],
+                        slices: 1,
+                        probe,
+                        camera,
+                    });
+                }
+                let Some(probe) = probe else {
+                    once!("no sky probe after CS_RayMiss: another table");
+                    return false;
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: probe,
+                    depth: probe,
+                    aux0: None,
+                    aux1: None,
+                    format: 0,
+                    size: [0, 0],
+                    slices: 6,
+                    probe: Some(probe),
+                    camera: None,
+                });
+            }
+            Role::Secondary => {
+                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                    once!("no depth for secondary view stand-in: another table");
+                    return false;
+                };
+                let target = entry(ResourceType::Uav, SECONDARY_U32)
+                    .filter(|(of, _)| {
+                        of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && of.Format.0 == 42
+                            && (of.Width, of.Height) == (seen.Width, seen.Height)
+                    })
+                    .or_else(|| {
+                        entry(ResourceType::Uav, SECONDARY_F32).filter(|(of, _)| {
+                            of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                                && matches!(of.Format.0, 26 | 10)
+                                && (of.Width, of.Height) == (seen.Width, seen.Height)
+                        })
+                    });
+                let Some((of, image)) = target else {
+                    once!("no output image for secondary view stand-in");
+                    return false;
+                };
+                let camera = crate::live::AMBIENT_CAMERA
+                    .get()
+                    .then(|| self.table_camera(t, VIEW_SECONDARY))
+                    .flatten();
+                return crate::ambient::after(list, role, &Views {
+                    image,
+                    depth,
+                    aux0: None,
+                    aux1: None,
+                    format: of.Format.0 as u32,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    probe: None,
+                    camera,
+                });
+            }
+            Role::Lights => {
+                let (Some(list_h), Some(colors_h), Some(view_h)) = (
+                    handle(ResourceType::Srv, LIGHT_LIST),
+                    handle(ResourceType::Srv, LIGHT_COLORS),
+                    handle(ResourceType::Srv, VIEW_LIGHTS),
+                ) else {
+                    once!("no local light buffers after CS_ShadowTileBalanceRTCost");
+                    return false;
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: list_h,
+                    depth: list_h,
+                    aux0: Some(colors_h),
+                    aux1: Some(view_h),
+                    format: 0,
+                    size: [384, 1],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            Role::Laser => {
+                let (Some(list_h), Some(mask_h), Some(out_h)) = (
+                    handle(ResourceType::Srv, LASER_LIST),
+                    handle(ResourceType::Srv, LASER_MASK),
+                    handle(ResourceType::Uav, LASER_OUT),
+                ) else {
+                    once!("no laser buffers after CS_LaserLightShadowRaytracing");
+                    return false;
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: out_h,
+                    depth: list_h,
+                    aux0: Some(mask_h),
+                    aux1: None,
+                    format: 0,
+                    size: [384, 1],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            Role::Particle => {
+                let (Some(counts_h), Some(emitters_h), Some(state_h)) = (
+                    handle(ResourceType::Srv, PARTICLE_COUNTS),
+                    handle(ResourceType::Srv, PARTICLE_EMITTERS),
+                    handle(ResourceType::Uav, PARTICLE_STATE),
+                ) else {
+                    once!("no particle buffers after CS_CollisionRaytraced");
+                    return false;
+                };
+                let emitter_idx = match self.roots_ref(true).get(2) {
+                    Some(Root::Constants(c)) => c.first().copied().unwrap_or(0),
+                    _ => 0,
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: state_h,
+                    depth: counts_h,
+                    aux0: Some(emitters_h),
+                    aux1: None,
+                    format: 0,
+                    size: [groups[0], emitter_idx],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                });
+            }
+            _ => {}
+        }
         let image = match role {
-            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: false } => entry(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: true } => entry(ResourceType::Uav, LIGHT_CB),
             Role::Radiance => entry(ResourceType::Uav, RADIANCE),
             Role::Air => entry(ResourceType::Uav, AIR),
-            Role::Reflect => REFLECTED.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::Alpha => entry(ResourceType::Uav, ALPHA),
+            Role::Reflect(kind) => kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => unreachable!(),
         };
         let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Reflect => entry(ResourceType::Srv, REFLECT_DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
+            Role::Reflect(kind) => entry(ResourceType::Srv, kind.depth),
+            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => unreachable!(),
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || volume != matches!(role, Role::Air | Role::Alpha)
+        {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
-        // The title's sky probe, for the reflections' sky-lit test: a cube
-        // of R9G9B9E5 (six slices) where the resolve's table has it.
-        let probe = (role == Role::Reflect)
-            .then(|| entry(ResourceType::Srv, SKY_PROBE))
-            .flatten()
-            .filter(|(p, _)| {
-                p.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && p.Format.0 == 67 && p.DepthOrArraySize == 6
-            })
-            .map(|(_, handle)| handle);
-        if role == Role::Reflect && probe.is_none() {
-            once!("no sky probe for the reflections' sky-lit test: another table");
+        let camera = role
+            .view_slot()
+            .filter(|_| crate::live::AMBIENT_CAMERA.get())
+            .and_then(|at| self.table_camera(t, at));
+        if role.view_slot().is_some() && crate::live::AMBIENT_CAMERA.get() && camera.is_none() {
+            once!(?role, "no camera constants for the stand-in: using fallback 0.1 m / 0.45");
         }
+        let raw_light = match role {
+            Role::Resolve { cb } => entry(ResourceType::Srv, if cb { RAW_LIGHT_CB } else { RAW_LIGHT })
+                .filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Format.0 == 67
+                        && (d.Width, d.Height) == (of.Width, of.Height)
+                })
+                .map(|(_, h)| h),
+            _ => None,
+        };
+        let view_buf = matches!(role, Role::Resolve { .. })
+            .then(|| handle(ResourceType::Srv, VIEW_RESOLVE))
+            .flatten();
         crate::ambient::after(list, role, &Views {
             image,
             depth,
+            aux0: raw_light,
+            aux1: view_buf,
+            format: of.Format.0 as u32,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
-            probe,
+            probe: None,
+            camera,
         })
+    }
+
+    /// Reads `[near, tan_y]` from the title's 288-byte view constants buffer
+    /// SRV at `(slot, offset)` of the bound compute table.
+    fn table_camera(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<[f32; 2]> {
+        t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (address, len) = match &view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            other => crate::descriptor::host::buffer_range(other)?,
+        };
+        if len < 60 {
+            return None;
+        }
+        let mut bytes = [0u8; 60];
+        if !crate::host::read_into(address as *const u8, &mut bytes) {
+            return None;
+        }
+        crate::ambient::camera_from_view(&bytes)
     }
 
     /// The view a shader of the bound pipeline reads through a table, at
@@ -4914,17 +5120,21 @@ impl State {
     /// constant buffers ([`State::constants_in_place`]): its constant buffers
     /// are in title memory in place, the card's to read where they are, with
     /// nothing to refresh (as for a fresh table's, `constant_raw_at`).
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool, kept: bool) {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
-        };
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn table_entry(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        kind: ResourceType,
+        kept: bool,
+        frame: u64,
+        entry_quick: bool,
+        stores: bool,
+        tested_depth: usize,
+        now: &mut MemoStamp,
+    ) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Made from this record already, as `mirror` would find first, and
@@ -4933,37 +5143,30 @@ impl State {
         // the view made each time). Most entries of most draws (105,925 of
         // 185,417 a frame, play-1127-1026), each a view looked up and copied
         // for nothing (4 % of the translating threads' time).
-        if !(kept && u.kind == ResourceType::Cbv)
-            && memo_on()
-            && crate::toggled!("VICTORY_ENTRY_QUICK")
+        if !(kept && kind == ResourceType::Cbv)
+            && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(list, u.kind, handle, words)
+            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
         {
-            if texture {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
-            }
+            host.tabled_in(index, texture, frame);
             return;
         }
         // The host slot is made every time (other threads make and unmake
         // slots too); only what `readable` does is remembered.
         if let Some(view) = host.mirror(index, handle, true) {
-            if kept && u.kind == ResourceType::Cbv {
+            if kept && kind == ResourceType::Cbv {
                 crate::port_cbv::in_place(match view {
                     View::Constant(_, size) => size,
                     _ => 0,
                 });
-                host.slot_tabled(index);
+                host.tabled_in(index, false, frame);
                 return;
             }
-            self.entry_readable(list, u.kind, handle, words, &view);
+            self.entry_readable(list, kind, handle, words, &view);
+            now.epoch = list.epoch();
+            now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
-            }
+            host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
         }
     }
 
@@ -5086,15 +5289,22 @@ impl State {
     /// Whether this list went through the record `words` at `handle` for
     /// the same reader with nothing changed since ([`State::entry_readable`]'s
     /// memo, counted as found): then whether its view is a texture's.
-    fn entry_done(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3]) -> Option<bool> {
-        let tested = TESTED_DEPTH.get();
-        let key = (handle, words, kind, STORES.get(), tested.0);
+    #[inline]
+    fn entry_done(
+        &mut self,
+        now: MemoStamp,
+        kind: ResourceType,
+        words: [u32; 3],
+        stores: bool,
+        tested_depth: usize,
+    ) -> Option<bool> {
+        let key = (words, kind, stores, tested_depth);
         let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
-        if stamp != MemoStamp::now(list) {
+        if stamp != now {
             return None;
         }
         if depth {
-            TESTED_DEPTH.set((tested.0, true));
+            TESTED_DEPTH.set((tested_depth, true));
         }
         memo_count(Memo::Entry, true);
         Some(texture)
@@ -5102,7 +5312,7 @@ impl State {
 
     fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
         let tested = TESTED_DEPTH.get();
-        let key = (handle, words, kind, STORES.get(), tested.0);
+        let key = (words, kind, STORES.get(), tested.0);
         let now = MemoStamp::now(list);
         if memo_on()
             && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
@@ -5125,8 +5335,6 @@ impl State {
         if after == words {
             let texture = crate::descriptor::host::is_texture_view(view);
             self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
-        } else {
-            self.entries_ready.remove(&key);
         }
         memo_count(Memo::Entry, false);
     }
@@ -5246,10 +5454,54 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute, selected_slot(&kept_mask, group.slot));
+        if !plan.direct.is_empty() {
+            let mut now = MemoStamp::now(list);
+            let frame = now.moment >> 32;
+            let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
+            let stores = STORES.get();
+            let tested_depth = TESTED_DEPTH.get().0;
+            let mut last: (usize, Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>) =
+                (usize::MAX, None);
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if selected_slot(&fresh, group.slot) {
+                    continue;
+                }
+                if last.0 != g {
+                    let resolved = self
+                        .roots_ref(compute)
+                        .get(usize::from(group.slot))
+                        .and_then(|root| match *root {
+                            Root::Table(table) => {
+                                let heap = self.heap_of(table)?;
+                                let host = heap.host()?;
+                                Some((table, heap, host))
+                            }
+                            _ => None,
+                        });
+                    last = (g, resolved);
+                }
+                let Some((table, heap, host)) = last.1 else {
+                    continue;
+                };
+                let u = &group.entries[e];
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(index) = heap.index(handle) else {
+                    continue;
+                };
+                self.table_entry(
+                    list,
+                    host,
+                    index,
+                    handle,
+                    u.kind,
+                    selected_slot(&kept_mask, group.slot),
+                    frame,
+                    entry_quick,
+                    stores,
+                    tested_depth,
+                    &mut now,
+                );
             }
         }
         let mut made = Few::default();
@@ -6148,7 +6400,7 @@ impl State {
             // The reflections' resolve runs indirectly (`crate::ambient`).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
-                && self.ambient(list, p, role)
+                && self.ambient(list, p, role, [0, 0, 0])
             {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -6447,10 +6699,10 @@ impl MemoStamp {
 /// Root views kept by a list ([`State::root_view_ready`]).
 const ROOT_VIEWS_KEPT: usize = 16;
 
-/// A table entry as [`readable`] goes by it: its handle, its record words
-/// (the first two as one), the kind the shader reads it as, whether the
-/// shader stores, the depth target the draw only tests.
-type EntryKey = (u64, u64, u32, ResourceType, bool, usize);
+/// A table entry as [`readable`] goes by it: its record words (`[a, b]` as
+/// one `u64`, `c` packed with `kind` and `stores` in the second `u64`), and
+/// the depth target the draw only tests.
+type EntryKey = (u64, u64, usize);
 
 /// The table entries [`readable`] went through in a list
 /// ([`State::entry_readable`]): when, whether that read the tested depth
@@ -6475,15 +6727,23 @@ impl EntriesReady {
     /// entries: a map with no more room keeps it from list to list.
     const ROOM: usize = 28_672;
 
-    fn key((handle, [a, b, c], kind, stores, tested): (u64, [u32; 3], ResourceType, bool, usize)) -> EntryKey {
-        (handle, u64::from(a) << 32 | u64::from(b), c, kind, stores, tested)
+    #[inline]
+    fn key(([a, b, c], kind, stores, tested): ([u32; 3], ResourceType, bool, usize)) -> EntryKey {
+        let kind_bits = match kind {
+            ResourceType::Cbv => 0u64,
+            ResourceType::Srv => 1u64,
+            ResourceType::Uav => 2u64,
+            ResourceType::Sampler => 3u64,
+            ResourceType::Other(v) => 4u64 | (u64::from(v) << 3),
+        };
+        (u64::from(a) << 32 | u64::from(b), u64::from(c) | (kind_bits << 32) | (u64::from(stores) << 43), tested)
     }
 
-    fn get(&self, key: &(u64, [u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {
+    fn get(&self, key: &([u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {
         self.0.get(&Self::key(*key))
     }
 
-    fn note(&mut self, key: (u64, [u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
+    fn note(&mut self, key: ([u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
         let key = Self::key(key);
         if self.0.capacity() == 0
             && let Some(kept) = rooms().then(|| ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten()
@@ -6497,7 +6757,8 @@ impl EntriesReady {
         self.0.insert(key, done);
     }
 
-    fn remove(&mut self, key: &(u64, [u32; 3], ResourceType, bool, usize)) {
+    #[cfg(test)]
+    fn remove(&mut self, key: &([u32; 3], ResourceType, bool, usize)) {
         self.0.remove(&Self::key(*key));
     }
 
@@ -7397,28 +7658,27 @@ mod memo_tests {
     fn table_entries_are_kept_by_all_they_are_read_by() {
         let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
         let mut ready = EntriesReady::default();
-        let key = (0x4000_0000u64, [5u32, 6, 7], ResourceType::Srv, true, 0usize);
+        let key = ([5u32, 6, 7], ResourceType::Srv, true, 0usize);
         ready.note(key, (stamp, true, false));
         assert_eq!(ready.get(&key), Some(&(stamp, true, false)));
         for other in [
-            (0x4000_0020, [5, 6, 7], ResourceType::Srv, true, 0),
-            (0x4000_0000, [6, 5, 7], ResourceType::Srv, true, 0),
-            (0x4000_0000, [5, 6, 8], ResourceType::Srv, true, 0),
-            (0x4000_0000, [5, 6, 7], ResourceType::Uav, true, 0),
-            (0x4000_0000, [5, 6, 7], ResourceType::Srv, false, 0),
-            (0x4000_0000, [5, 6, 7], ResourceType::Srv, true, 9),
+            ([6, 5, 7], ResourceType::Srv, true, 0),
+            ([5, 6, 8], ResourceType::Srv, true, 0),
+            ([5, 6, 7], ResourceType::Uav, true, 0),
+            ([5, 6, 7], ResourceType::Srv, false, 0),
+            ([5, 6, 7], ResourceType::Srv, true, 9),
         ] {
             assert_eq!(ready.get(&other), None, "{other:?}");
         }
         ready.remove(&key);
         assert_eq!(ready.get(&key), None);
-        for handle in 0..EntriesReady::MOST as u64 {
-            ready.note((handle * 32, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, false, true));
+        for rec in 0..EntriesReady::MOST as u32 {
+            ready.note(([1, rec, 3], ResourceType::Srv, true, 0), (stamp, false, true));
         }
         assert_eq!(ready.0.len(), EntriesReady::MOST);
         // One known is noted again in place; a new one past the bound lets
         // the others go.
-        ready.note((0, [1, 2, 3], ResourceType::Srv, true, 0), (stamp, true, true));
+        ready.note(([1, 0, 3], ResourceType::Srv, true, 0), (stamp, true, true));
         assert_eq!(ready.0.len(), EntriesReady::MOST);
         ready.note(key, (stamp, false, true));
         assert_eq!(ready.0.len(), 1);
@@ -7431,12 +7691,12 @@ mod memo_tests {
     fn table_entries_coming_and_going_keep_the_room() {
         let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
         let mut ready = EntriesReady::default();
-        let key = |n: u64| (n * 64, [1, 2, 3], ResourceType::Srv, false, 0);
+        let key = |n: u32| ([1, n, 3], ResourceType::Srv, false, 0);
         // Nearly full, then a new entry in and an old one out, over and
         // over: what is taken out leaves its place unusable until the map is
         // put in order.
-        let full = EntriesReady::MOST as u64 - 1;
-        for n in 0..400_000u64 {
+        let full = EntriesReady::MOST as u32 - 1;
+        for n in 0..400_000u32 {
             ready.note(key(n), (stamp, false, false));
             if n >= full {
                 ready.remove(&key(n - full));
@@ -7456,15 +7716,15 @@ mod memo_tests {
         }
         let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
         let mut ready = EntriesReady::default();
-        for n in 0..1000u64 {
-            ready.note((n * 64, [1, 2, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+        for n in 0..1000u32 {
+            ready.note(([1, n, 3], ResourceType::Srv, false, 0), (stamp, false, false));
         }
         let kept = super::ROOM_COUNTS[1].load(Relaxed);
         drop(ready);
         assert!(super::ROOM_COUNTS[1].load(Relaxed) > kept || super::ROOMS.lock().unwrap().len() >= super::ROOMS_MOST);
         let taken = super::ROOM_COUNTS[0].load(Relaxed);
         let mut next = EntriesReady::default();
-        next.note((64, [1, 2, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+        next.note(([1, 0, 3], ResourceType::Srv, false, 0), (stamp, false, false));
         assert_eq!(next.0.len(), 1, "taken empty");
         assert!(super::ROOM_COUNTS[0].load(Relaxed) > taken || next.0.capacity() > 0);
     }
