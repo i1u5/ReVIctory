@@ -12,8 +12,7 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees. Planned:
-//! `present` (swap chain).
+//! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
 mod ambient;
@@ -46,6 +45,8 @@ mod bake;
 mod cores;
 pub mod descriptor;
 pub mod device;
+#[cfg(windows)]
+pub mod dlss;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
@@ -83,6 +84,8 @@ pub mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -135,6 +138,8 @@ mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
 #[cfg(windows)]
+pub mod recomp_mem;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
@@ -181,10 +186,13 @@ pub use soft::{
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
 #[cfg(windows)]
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
+#[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
+    title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

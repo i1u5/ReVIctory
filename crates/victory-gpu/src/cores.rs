@@ -258,8 +258,10 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
+        // (No sets, where the processors are all alike: any processor.)
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,10 +323,11 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
-        return;
-    }
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still told its priority ([`lane_priority`]). The title's job workers
+    // run at "highest" on any processor, and on one with equal cores (a
+    // 14-core Xeon E5 v4) the submitting thread and its helpers stayed under
+    // them: the switch did nothing there.
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
     if thread.is_null() {
@@ -333,7 +336,11 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        tracing::info!(what, of, "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)");
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
@@ -391,7 +398,7 @@ fn list_priority() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_PRIORITY"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_PRIORITY").is_none_or(|v| v != "0"))
 }
 
 /// Whether the list translators prefer the processors the threads a frame
@@ -406,7 +413,7 @@ fn list_other() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_OTHER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_OTHER").is_none_or(|v| v != "0"))
 }
 
 /// The processor sets a list translator is told (none: any).
@@ -418,14 +425,51 @@ fn list_sets(sets: &[(u32, u8, u8)], fast: &[u32], other: bool, stage: u32) -> V
     }
 }
 
+/// Group-0 logical processor affinity bitmask for the given CPU set IDs.
+fn mask_of_sets(ids: &[u32]) -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut bytes = 0u32;
+    // SAFETY: size query then buffer fill for current process CPU sets.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut mask = 0usize;
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: record inside buffer bounded by `bytes`.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: CpuSet union member.
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 && ids.contains(&set.Id) && (set.LogicalProcessorIndex as u32) < usize::BITS {
+            mask |= 1usize << set.LogicalProcessorIndex;
+        }
+        at += info.Size as usize;
+    }
+    mask
+}
+
 /// The calling thread translates lists: it is told its processors and its
 /// priority now and as they change ([`list_priority`], [`list_other`]).
 pub(crate) fn translates() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
     };
     // SAFETY: our own thread; the handle stays open.
-    let thread = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    let thread = unsafe {
+        OpenThread(
+            THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION,
+            0,
+            GetCurrentThreadId(),
+        )
+    };
     if thread.is_null() {
         return;
     }
@@ -438,20 +482,59 @@ static LISTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// What the list translators are told now.
 fn lists_settle() {
-    use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, SetThreadAffinityMask, SetThreadPriority,
+        SetThreadSelectedCpuSets,
+    };
     // (With both off nothing was asked of the system before, nor is now.)
     static ASKED_FOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(list_priority() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
+    let other = list_other();
+    if !(list_priority() || other || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
     ASKED_FOR.store(true, std::sync::atomic::Ordering::Relaxed);
     let sets = cpu_sets();
-    let own = list_sets(&sets, &fast_of(&sets), list_other(), stage());
-    for &thread in LISTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        // SAFETY: a handle kept open, and the system's own set ids (none: all).
+    let own = list_sets(&sets, &fast_of(&sets), other, stage());
+    // When targeting the second CCD (`list_other()`), use a hard affinity mask
+    // in addition to `SetThreadSelectedCpuSets`: on dual-CCD X3D CPUs (e.g.
+    // 9950X3D), AMD's 3D V-Cache Provisioning Package (`AmdPpkgSvc`) dynamically
+    // core-parks CCD1 when the game window is focused, which overrides soft CPU
+    // sets and dumps all Above-Normal translator threads onto CCD0. Hard
+    // affinity forces Windows to keep CCD1 unparked for the translators.
+    let hard_mask = if other && !own.is_empty() {
+        mask_of_sets(&own)
+    } else {
+        let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+        // SAFETY: plain process affinity query.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) } != 0 {
+            proc_mask
+        } else {
+            0
+        }
+    };
+    let threads = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    for &thread in threads.iter() {
+        // SAFETY: a handle kept open with SET/QUERY rights, and valid masks/set ids.
         unsafe {
-            SetThreadSelectedCpuSets(thread as _, if own.is_empty() { std::ptr::null() } else { own.as_ptr() }, own.len() as u32);
+            if hard_mask != 0 {
+                SetThreadAffinityMask(thread as _, hard_mask);
+            }
+            SetThreadSelectedCpuSets(
+                thread as _,
+                if own.is_empty() { std::ptr::null() } else { own.as_ptr() },
+                own.len() as u32,
+            );
             SetThreadPriority(thread as _, i32::from(list_priority()));
+        }
+    }
+    if other && hard_mask != 0 {
+        static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if LOGGED.swap(hard_mask, std::sync::atomic::Ordering::Relaxed) != hard_mask {
+            tracing::info!(
+                mask = format_args!("{hard_mask:#x}"),
+                threads = threads.len(),
+                "list translators hard-pinned to the other complex (VICTORY_LIST_OTHER)"
+            );
         }
     }
 }
@@ -513,6 +596,9 @@ fn title_place(t: &TitleThread, n: usize, all: usize, free: bool) -> bool {
 /// The title names the processors `thread` runs on. Gives what it named
 /// before (or the system's set, the first time); `None`: the system refused
 /// (its last error stands).
+// (The pointer is an OS thread handle the title holds, not memory we read:
+// the system answers for a wrong one.)
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn title_names_processors(
     thread: *mut std::ffi::c_void,
     named: windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
@@ -563,6 +649,8 @@ pub fn title_names_processors(
 }
 
 /// The processors the title named for `thread`, if it did.
+// (As above: a handle, not memory.)
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn title_named_processors(
     thread: *mut std::ffi::c_void,
 ) -> Option<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY> {
@@ -684,155 +772,6 @@ mod tests {
         assert_eq!((of("victory-relay"), of("victory-heap-sync"), of("victory-textures")), (1, 1, 0));
         let before = |what| priority_of(part_of(what), false);
         assert_eq!((before("victory-submit"), before("victory-wide")), (1, 0));
-    }
-
-    /// Threads like the title's and ours in a dense place (their number,
-    /// processors, priorities and shares of time as read from the running
-    /// title and the profile of play-20261128-170540), and what a piece of the
-    /// submitting thread's work takes among them: 0.5 ms of its own, then 7
-    /// parts of 0.3 ms shared with six helpers. With the title's threads on the
-    /// console's processors and free, and with the priorities raised or not.
-    #[test]
-    #[ignore = "loads the machine for half a minute; its numbers mean something with nothing else running"]
-    fn a_piece_of_the_lanes_work_beside_the_titles_threads() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-        use std::sync::{Arc, Barrier};
-        use std::time::{Duration, Instant};
-        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
-        use windows_sys::Win32::System::Threading::*;
-        // An amount of work, not a time: so many rounds, as many as take a
-        // microsecond on a processor that does nothing else.
-        let rounds = |n: u64| {
-            let mut x = 1u64;
-            for i in 0..n {
-                x = std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i);
-            }
-            std::hint::black_box(x);
-        };
-        let of_a_us = (0..20)
-            .map(|_| {
-                let began = Instant::now();
-                rounds(1_000_000);
-                1_000_000 / (began.elapsed().as_micros() as u64).max(1)
-            })
-            .max()
-            .unwrap_or(1);
-        let spin = move |us: u64| rounds(us * of_a_us);
-        let all = process_set();
-        let sets = cpu_sets();
-        let fast = fast_sets(&sets, false);
-        let keep = |fast: &[u32]| {
-            // SAFETY: this thread and the system's own set ids.
-            unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
-        };
-        for (free, raised) in [(false, false), (false, true), (true, false), (true, true), (false, false), (true, true)] {
-            let stop = Arc::new(AtomicBool::new(false));
-            let mut threads = Vec::new();
-            let mut load = |count: usize, mask: Option<usize>, priority: i32, percent: u64, ours: bool| {
-                for _ in 0..count {
-                    let (stop, fast) = (stop.clone(), fast.clone());
-                    let n = threads.len();
-                    threads.push(std::thread::spawn(move || {
-                        // SAFETY: this thread's own placing.
-                        unsafe {
-                            SetThreadPriority(GetCurrentThread(), priority);
-                            if let Some(mask) = mask {
-                                let on = title_set(mask, 0, all, free);
-                                let set = GROUP_AFFINITY { Mask: on, Group: 0, Reserved: [0; 3] };
-                                SetThreadGroupAffinity(GetCurrentThread(), &set, std::ptr::null_mut());
-                                if let Some(p) = title_ideal(n, all).filter(|_| free) {
-                                    SetThreadIdealProcessor(GetCurrentThread(), p);
-                                }
-                            }
-                        }
-                        if ours {
-                            keep(&fast);
-                        }
-                        // Pieces of 0.3 to 3 ms, the rest of the time asleep;
-                        // the share kept over the run.
-                        let mut x = n as u64 * 0x9E37_79B9 + 1;
-                        let began = Instant::now();
-                        let mut did = 0u64;
-                        while !stop.load(Relaxed) {
-                            x ^= x << 13;
-                            x ^= x >> 7;
-                            x ^= x << 17;
-                            let piece = 300 + x % 2700;
-                            spin(piece);
-                            did += piece;
-                            let due = Duration::from_micros(did * 100 / percent);
-                            std::thread::sleep(due.saturating_sub(began.elapsed()).max(Duration::from_micros(50)));
-                        }
-                    }));
-                }
-            };
-            load(8, Some(0xff), 2, 42, false);
-            load(11, Some(0x1f00), 1, 24, false);
-            load(4, Some(0x3fff), 1, 35, false);
-            load(1, Some(0x2000), 15, 60, false);
-            load(12, None, 0, 48, false);
-            load(5, None, 0, 25, true);
-            load(6, None, 0, 12, false);
-            let jobs = Arc::new((AtomicUsize::new(usize::MAX), AtomicUsize::new(0), Barrier::new(7), Barrier::new(7)));
-            let mut helpers = Vec::new();
-            for _ in 0..6 {
-                let (jobs, stop, fast) = (jobs.clone(), stop.clone(), fast.clone());
-                helpers.push(std::thread::spawn(move || {
-                    keep(&fast);
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority_of(Part::Helper, raised)) };
-                    loop {
-                        jobs.2.wait();
-                        if stop.load(Acquire) {
-                            return;
-                        }
-                        while jobs.0.fetch_sub(1, AcqRel) - 1 < 1000 {
-                            spin(300);
-                            jobs.1.fetch_add(1, AcqRel);
-                        }
-                        jobs.3.wait();
-                    }
-                }));
-            }
-            let lane = std::thread::spawn({
-                let (jobs, stop, fast) = (jobs.clone(), stop.clone(), fast.clone());
-                move || {
-                    keep(&fast);
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority_of(Part::Lane, raised)) };
-                    std::thread::sleep(Duration::from_millis(500));
-                    let mut took: Vec<f64> = Vec::new();
-                    for _ in 0..1200 {
-                        let began = Instant::now();
-                        spin(500);
-                        jobs.0.store(7, Release);
-                        jobs.2.wait();
-                        while jobs.0.fetch_sub(1, AcqRel) - 1 < 1000 {
-                            spin(300);
-                            jobs.1.fetch_add(1, AcqRel);
-                        }
-                        jobs.3.wait();
-                        took.push(began.elapsed().as_secs_f64() * 1e3);
-                        std::thread::sleep(Duration::from_micros(200));
-                    }
-                    stop.store(true, Release);
-                    jobs.2.wait();
-                    took.sort_by(f64::total_cmp);
-                    took
-                }
-            });
-            let took = lane.join().unwrap();
-            helpers.into_iter().for_each(|h| h.join().unwrap());
-            threads.into_iter().for_each(|t| t.join().unwrap());
-            println!(
-                "title free {free}, priorities raised {raised}: mean {:.2} ms, median {:.2}, nine tenths {:.2}, 99 % {:.2}, most {:.2}",
-                took.iter().sum::<f64>() / took.len() as f64,
-                took[took.len() / 2],
-                took[took.len() * 9 / 10],
-                took[took.len() * 99 / 100],
-                took[took.len() - 1]
-            );
-        }
     }
 
     const MB: u32 = 1 << 20;

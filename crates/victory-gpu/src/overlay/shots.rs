@@ -183,27 +183,30 @@ fn every_tab_is_drawn_and_written() {
         (5_412, Some(0.0)),
     );
     super::feed::publish(
-        "Streaming",
+        "Title streaming (VICTORY_TITLE_STREAM_PROBE)",
         vec![
-            ("Title frames".into(), "31.2 a second".into()),
-            ("Texture level pool".into(), "1840 MB in use of 2048 MB".into()),
-            ("Batch ring".into(), "9.4 begun/s, at most 14 in flight".into()),
+            ("Title frames".into(), "49.2 a second".into()),
+            ("Texture level pool".into(), "2636 MB in use (most 2754, peak 4076) of 6236 MB".into()),
+            ("Batch ring".into(), "14.2 begun/s, 14.0 retired/s, at most 3 in flight, 21 MB in flight or reserved".into()),
+            ("Job lists".into(), "3.2 waiting (most 21), 0.5 issued (most 21), 1.1 to let go, at least 59 free of 64".into()),
+            ("First list".into(), "due yet held at 0% of looks (0 frames), not due yet at 60%".into()),
         ],
     );
     let (width, height) = (1920, 1080);
     for (tab, name) in [
-        (Tab::Stats, "stats"),
+        (Tab::Display, "display"),
+        (Tab::Graphics, "graphics"),
         (Tab::Lighting, "lighting"),
-        (Tab::Switches, "switches"),
-        (Tab::Diagnostics, "tools"),
-        (Tab::Title, "game-settings"),
+        (Tab::Overlay, "overlay"),
+        (Tab::Dev, "dev"),
     ] {
         let back = egui::Context::default();
         let front = egui::Context::default();
         ui::apply_style(&front);
         front.style_mut(|s| s.animation_time = 0.0);
-        let mut state = MenuState { tab, ..Default::default() };
-        if tab == Tab::Title {
+        let mut state = MenuState::default();
+        state.tab = tab;
+        if tab == Tab::Graphics {
             state.title_edits.push(("directionalShadowQuality", 3));
         }
         let mut draw_back = |ctx: &egui::Context| backdrop(ctx);
@@ -213,14 +216,13 @@ fn every_tab_is_drawn_and_written() {
             ui::menu(ctx, &stats, &mut state, true, &mut actions);
         };
         let rgb = render(host, (width, height), &mut [(&back, &mut draw_back), (&front, &mut draw_front)]);
-        // The centered menu's dusk-plum backdrop covers the middle of the frame
-        // (clearly darker/cooler than the bright sunset sky behind it).
+        // The floating left Vice Glass drawer covers the left third of the frame.
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 3) as usize;
             [rgb[i], rgb[i + 1], rgb[i + 2]]
         };
-        let menu = at(width / 2, height / 2);
-        assert!(menu[0] < 180 && menu[1] < 120 && menu[2] < 160, "the menu's dusk-plum backdrop at {menu:?}");
+        let menu = at(width / 6, height / 2);
+        assert!(menu[0] < 120 && menu[1] < 100 && menu[2] < 140, "the drawer's Vice Glass backdrop at {menu:?}");
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             let path = folder.join(format!("overlay-{name}.png"));
